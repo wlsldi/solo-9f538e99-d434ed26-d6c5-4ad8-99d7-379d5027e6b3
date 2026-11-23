@@ -18,7 +18,7 @@ _LIVE_SCHEDULERS: list = []
 
 
 def make_scheduler(memory_limit, *, load_delay=0.0, infer_delay=0.0,
-                   fail_next=None, no_sleep=True):
+                   fail_next=None, no_sleep=True, max_workers=32):
     model = LinearLoRAModel(dim_in=DIM_IN, dim_out=DIM_OUT)
     metas = []
     for adapter_id, rank in RANKS.items():
@@ -29,7 +29,7 @@ def make_scheduler(memory_limit, *, load_delay=0.0, infer_delay=0.0,
     scheduler = LoRAScheduler(
         model=model, adapter_metas=metas, memory_limit=memory_limit,
         load_delay=load_delay, infer_delay=infer_delay,
-        fail_next=fail_next, max_workers=32,
+        fail_next=fail_next, max_workers=max_workers,
     )
     if no_sleep:
         scheduler._simulate_work = lambda *a, **k: None
@@ -70,3 +70,19 @@ def wait_state(scheduler, rid, states, timeout=10.0):
 
 def wait_done(scheduler, rid, timeout=10.0):
     return wait_state(scheduler, rid, TERMINAL_STATES, timeout)
+
+
+def wait_until(predicate, timeout=10.0, interval=0.01):
+    """轮询直到谓词成立。"""
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    raise AssertionError("谓词在超时前未成立")
+
+
+def get_record(scheduler, rid):
+    with scheduler._lock:
+        return next(r for r in scheduler._requests if r.id == rid)

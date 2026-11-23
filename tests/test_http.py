@@ -125,3 +125,171 @@ def test_clear_history():
     client.delete("/api/requests")
     state = client.get("/api/state").get_json()
     assert state["requests"] == []
+
+
+# --------------------------------------------------------------------------
+# 运行时缩容
+# --------------------------------------------------------------------------
+def _shrink_app(limit="1MiB"):
+    app = create_app({
+        "LORA_DIM_IN": "16",
+        "LORA_DIM_OUT": "12",
+        "LORA_MEMORY_LIMIT": limit,
+        "LORA_LOAD_DELAY": "0",
+        "LORA_INFER_DELAY": "0",
+    })
+    app.scheduler._simulate_work = lambda *a, **k: None
+    return app
+
+
+def _submit_wait(client, adapter_id="lora-small"):
+    rid = client.post("/api/requests", json={"adapter_id": adapter_id}).get_json()["id"]
+    return _wait(client, rid)
+
+
+def test_shrink_endpoint_switches_effective_limit():
+    app = _shrink_app()
+    client = app.test_client()
+    _submit_wait(client, "lora-small")
+    _submit_wait(client, "lora-medium")
+
+    state = client.get("/api/state").get_json()
+    small = next(a for a in state["adapters"] if a["id"] == "lora-small")["nbytes"]
+
+    resp = client.post("/api/shrink", json={"limit": small, "adapter_id": "lora-small"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["target"] is None  # 立即生效
+    assert body["effective_limit"] == small
+
+    state = client.get("/api/state").get_json()
+    assert state["memory"]["limit"] == small
+    assert state["shrink"]["active"] is False
+    assert state["shrink"]["target"] is None
+    # 闲置的 medium 权重被卸载以腾出空间
+    medium = next(a for a in state["adapters"] if a["id"] == "lora-medium")
+    assert medium["state"] != "resident"
+
+
+def test_shrink_endpoint_rejects_invalid_settings():
+    app = _shrink_app()
+    client = app.test_client()
+
+    # 未驻留
+    resp = client.post("/api/shrink", json={"limit": "1MiB", "adapter_id": "lora-small"})
+    assert resp.status_code == 409
+    assert "未驻留" in resp.get_json()["error"]
+
+    # 目标装不下所选适配器
+    _submit_wait(client, "lora-medium")
+    resp = client.post("/api/shrink", json={"limit": "1", "adapter_id": "lora-medium"})
+    assert resp.status_code == 409
+    assert "装不下" in resp.get_json()["error"]
+
+    # 未知适配器
+    resp = client.post("/api/shrink", json={"limit": "1MiB", "adapter_id": "nope"})
+    assert resp.status_code == 409
+
+    # 参数缺失 / 格式错误
+    assert client.post("/api/shrink", json={"adapter_id": "lora-small"}).status_code == 400
+    assert client.post("/api/shrink", json={"limit": "abc", "adapter_id": "lora-small"}).status_code == 400
+    assert client.post("/api/shrink", json={"limit": "1MiB"}).status_code == 400
+
+
+def test_shrink_endpoint_shows_both_limits_while_pending():
+    import time as _time
+    import threading
+    from app.scheduler import A_RESIDENT
+
+    app = create_app({
+        "LORA_DIM_IN": "16", "LORA_DIM_OUT": "12",
+        "LORA_MEMORY_LIMIT": "4MiB", "LORA_LOAD_DELAY": "0", "LORA_INFER_DELAY": "0",
+    })
+    sched = app.scheduler
+    gate = threading.Event()
+    original = sched._simulate_work
+
+    def controlled(seconds, *, reason, adapter_id=None):
+        if reason == "加载" and adapter_id == "lora-large":
+            gate.wait(timeout=10)
+        original(seconds, reason=reason, adapter_id=adapter_id)
+
+    sched._simulate_work = controlled
+    sched.test_gates.append(gate)
+    client = app.test_client()
+
+    _submit_wait(client, "lora-small")
+    assert sched.adapters["lora-small"].state == A_RESIDENT
+    rid = client.post("/api/requests", json={"adapter_id": "lora-large"}).get_json()["id"]
+
+    deadline = _time.time() + 10
+    while _time.time() < deadline:
+        with sched._lock:
+            rec = next(r for r in sched._requests if r.id == rid)
+            if rec.status == "loading":
+                break
+        _time.sleep(0.01)
+    else:
+        raise AssertionError("large 未进入加载")
+
+    small = sched.adapters["lora-small"].nbytes
+    resp = client.post("/api/shrink", json={"limit": small, "adapter_id": "lora-small"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["active"] is True
+    assert body["target"] == small
+    assert body["effective_limit"] == 4 * 1024 * 1024  # 旧上限仍生效
+
+    state = client.get("/api/state").get_json()
+    assert state["memory"]["limit"] == 4 * 1024 * 1024
+    assert state["shrink"]["target"] == small
+    assert state["shrink"]["effective_limit"] == 4 * 1024 * 1024
+    assert state["shrink"]["pinned_adapter"] == "lora-small"
+
+    gate.set()
+
+
+def test_cancel_shrink_endpoint():
+    import time as _time
+    import threading
+    from app.scheduler import A_RESIDENT
+
+    app = create_app({
+        "LORA_DIM_IN": "16", "LORA_DIM_OUT": "12",
+        "LORA_MEMORY_LIMIT": "4MiB", "LORA_LOAD_DELAY": "0", "LORA_INFER_DELAY": "0",
+    })
+    sched = app.scheduler
+    gate = threading.Event()
+    original = sched._simulate_work
+
+    def controlled(seconds, *, reason, adapter_id=None):
+        if reason == "加载" and adapter_id == "lora-large":
+            gate.wait(timeout=10)
+        original(seconds, reason=reason, adapter_id=adapter_id)
+
+    sched._simulate_work = controlled
+    sched.test_gates.append(gate)
+    client = app.test_client()
+
+    _submit_wait(client, "lora-small")
+    assert sched.adapters["lora-small"].state == A_RESIDENT
+    rid = client.post("/api/requests", json={"adapter_id": "lora-large"}).get_json()["id"]
+    deadline = _time.time() + 10
+    while _time.time() < deadline:
+        with sched._lock:
+            if next(r for r in sched._requests if r.id == rid).status == "loading":
+                break
+        _time.sleep(0.01)
+
+    client.post("/api/shrink", json={
+        "limit": sched.adapters["lora-small"].nbytes, "adapter_id": "lora-small",
+    })
+    resp = client.delete("/api/shrink")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["active"] is False and body["target"] is None
+
+    gate.set()
+    _wait(client, rid)
+    state = client.get("/api/state").get_json()
+    assert state["shrink"]["active"] is False

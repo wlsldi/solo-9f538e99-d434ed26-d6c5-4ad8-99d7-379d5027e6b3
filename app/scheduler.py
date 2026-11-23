@@ -15,6 +15,20 @@
   后续请求会重新发起加载。
 * 慢加载期间：已驻留的适配器继续接单；放得下的冷适配器也可以并行
   开始加载（多块适配器允许同时在途加载）。
+
+运行时缩容（为同机其他服务腾内存）
+------------------------------------
+* 值班员可调低上限，并指定一款**已驻留**的适配器继续接单；未驻留、
+  目标装不下它、或已有缩容待生效时拒绝本次设置。
+* 缩容等待期间：生效上限仍是旧值，``shrink_target`` 是新目标；所选
+  适配器的权重被保留（即使闲置也不卸载）。
+* 其他适配器：已开始推理 / 已加入加载批次的请求照常结算；尚未认领的
+  请求立即暂停（``paused``），并退出工作线程，等待时不占线程。
+* 只卸载闲置（``resident`` 且 ``in_use == 0``）的权重；加载中的权重仍
+  按完整大小计入，不能取消。
+* 无论空间由卸载还是加载失败腾出，只要 ``committed <= shrink_target``
+  就自动把生效上限切到目标、恢复暂停的请求；恢复时单份权重仍超新上限
+  的请求直接拒绝。
 """
 from __future__ import annotations
 
@@ -33,6 +47,7 @@ from .model import LinearLoRAModel
 PENDING = "pending"        # 已提交，等待内存/加载
 LOADING = "loading"        # 适配器加载中（请求在等权重）
 RUNNING = "running"        # 权重就绪，推理中
+PAUSED = "paused"          # 缩容生效中，暂时不占工作线程
 SUCCESS = "success"
 FAILED = "failed"
 REJECTED = "rejected"
@@ -79,6 +94,8 @@ class RequestRecord:
     infer_ms: float | None = None
     loaded_for: bool = False        # 本次请求是否触发了实际加载
     claimed: bool = False           # 是否已认领（计入适配器 in_use）
+    worker_active: bool = False     # 是否有工作线程正在负责该请求
+    epoch: int = 0                  # 调度轮次；暂停/恢复会递增，旧线程据此退出
     gen: int | None = None
     events: list = field(default_factory=list)
 
@@ -123,6 +140,13 @@ class LoRAScheduler:
         self.committed = 0             # 已占用额度（含加载中）
         self.evictions = 0
         self.current_loading: set[str] = set()  # 当前在途加载的适配器 id
+        # 缩容：等待期间生效上限沿用旧值，新目标另行记录
+        self.base_limit = int(memory_limit)     # 配置的基础上限
+        self.shrink_target: int | None = None   # 待生效的缩容目标
+        self.pinned_adapter: str | None = None  # 缩容期间保留的适配器
+        self.paused: dict[int, RequestRecord] = {}  # 暂停请求（不占线程）
+        self._pause_wakeups: list[RequestRecord] = []  # 需重新入池调度的请求
+        self.pause_reason: str | None = None
         # 测试用：注册在此的 threading.Event 会在 teardown 时强制 set，
         # 避免阻塞在门闩上的 loader 线程跨测试泄漏
         self.test_gates: list = []
@@ -151,8 +175,13 @@ class LoRAScheduler:
                     f"{self._fmt(self.memory_limit)}",
                 )
                 return record
-
-        self._pool.submit(self._process, record)
+            if self.shrink_target is not None and adapter.id != self.pinned_adapter:
+                # 缩容等待期间：非所选适配器的新请求尚未认领，直接暂停，
+                # 不占用工作线程；恢复时按新上限重新调度。
+                self._pause_record_locked(record)
+                return record
+            record.worker_active = True
+            self._pool.submit(self._process, record, record.epoch)
         return record
 
     def update_config(self, *, load_delay=None, infer_delay=None) -> dict:
@@ -173,6 +202,171 @@ class LoRAScheduler:
             else:
                 self.fail_next.discard(adapter_id)
             return adapter
+
+    # ------------------------------------------------------------------ #
+    # 运行时缩容
+    # ------------------------------------------------------------------ #
+    def shrink(self, target: int, pinned_adapter_id: str) -> dict:
+        """调低上限并指定保留的已驻留适配器；校验失败抛 ValueError。"""
+        with self._lock:
+            if target <= 0:
+                raise ValueError("目标上限必须大于 0")
+            adapter = self.adapters.get(pinned_adapter_id)
+            if adapter is None:
+                raise ValueError(f"未知适配器 {pinned_adapter_id}")
+            if self.shrink_target is not None:
+                raise ValueError(
+                    f"已有缩容待生效（目标 {self._fmt(self.shrink_target)}），"
+                    "请等其生效后再设置"
+                )
+            if adapter.state != A_RESIDENT:
+                raise ValueError(f"适配器 {adapter.id} 未驻留，不能指定为保留适配器")
+            if adapter.nbytes > target:
+                raise ValueError(
+                    f"目标上限 {self._fmt(target)} 装不下适配器 {adapter.id}"
+                    f"（需要 {self._fmt(adapter.nbytes)}）"
+                )
+
+            if target > self.memory_limit:
+                # 调高不涉及缩容等待，直接生效
+                self.base_limit = int(target)
+                self.memory_limit = int(target)
+                self._cond.notify_all()
+                return self._shrink_state_locked()
+
+            self.shrink_target = int(target)
+            self.pinned_adapter = adapter.id
+            # 立即进入缩容等待态（暂停未认领请求、尝试卸载闲置权重）
+            self._enter_shrink_locked()
+            self._drain_wakeups_locked()
+            return self._shrink_state_locked()
+
+    def cancel_shrink(self) -> dict:
+        """取消尚未生效的缩容：恢复原上限与暂停的请求。"""
+        with self._lock:
+            if self.shrink_target is not None:
+                self.shrink_target = None
+                self.pinned_adapter = None
+                self.pause_reason = None
+                self.memory_limit = self.base_limit
+                self._resume_paused_locked()
+                self._cond.notify_all()
+            self._drain_wakeups_locked()
+            return self._shrink_state_locked()
+
+    def _shrink_state_locked(self) -> dict:
+        return {
+            "effective_limit": self.memory_limit,
+            "target": self.shrink_target,
+            "pinned_adapter": self.pinned_adapter,
+            "paused": len(self.paused),
+            "active": self.shrink_target is not None,
+        }
+
+    def _enter_shrink_locked(self) -> None:
+        """调用时持锁：缩容目标已设置，暂停未认领请求并尝试腾挪。"""
+        self.pause_reason = f"缩容等待中（目标 {self._fmt(self.shrink_target)}）"
+        self._evict_idle_to_target_locked()
+        self._collect_paused_locked()
+        self._complete_shrink_if_fits_locked()
+        self._cond.notify_all()
+        self._drain_wakeups_locked()
+
+    def _after_quota_change_locked(self) -> None:
+        """调用时持锁：占用变化后推进缩容（卸载闲置 / 切换上限 / 恢复请求）。
+
+        恢复的请求由 ``_drain_wakeups_locked`` 统一重新入池（新线程会先等锁），
+        这样无论空间由卸载还是加载失败腾出，都能在同一出口完成恢复。
+        """
+        if self.shrink_target is None:
+            return
+        self._evict_idle_to_target_locked()
+        self._collect_paused_locked()
+        self._complete_shrink_if_fits_locked()
+        self._cond.notify_all()
+        self._drain_wakeups_locked()
+
+    def _evict_idle_to_target_locked(self) -> None:
+        """调用时持锁：只卸载闲置权重（加载中的不能动），保留指定适配器。"""
+        if self.shrink_target is None:
+            return
+        while self.committed > self.shrink_target:
+            idle = [
+                a for a in self.adapters.values()
+                if a.state == A_RESIDENT and a.in_use == 0
+                and a.id != self.pinned_adapter
+            ]
+            if not idle:
+                break
+            victim = min(idle, key=lambda a: a.last_used_at)
+            self.committed -= victim.nbytes
+            victim.state = A_UNLOADED
+            victim.weights = None
+            self.evictions += 1
+
+    def _collect_paused_locked(self) -> None:
+        """把尚未认领的排队请求移出工作线程，登记为暂停。"""
+        if self.shrink_target is None:
+            return
+        for record in list(self._requests):
+            if record.status != PENDING:
+                continue
+            if record.claimed or record.gen is not None:
+                continue  # 已认领 / 已加入加载批次：照常结算
+            if record.adapter_id == self.pinned_adapter:
+                continue  # 所选适配器继续接单
+            if record.id in self.paused:
+                continue
+            self._pause_record_locked(record)
+
+    def _complete_shrink_if_fits_locked(self) -> bool:
+        """占用降到目标内就切换生效上限，并按新上限恢复暂停请求。"""
+        if self.shrink_target is None or self.committed > self.shrink_target:
+            return False
+        old_limit = self.memory_limit
+        self.memory_limit = self.shrink_target
+        self.base_limit = self.shrink_target
+        self.shrink_target = None
+        self.pinned_adapter = None
+        self.pause_reason = None
+        self._resume_paused_locked()
+        if old_limit != self.memory_limit:
+            self._cond.notify_all()
+        return True
+
+    def _resume_paused_locked(self) -> None:
+        """调用时持锁：按新上限恢复暂停请求；单份超限的直接拒绝。"""
+        paused = list(self.paused.values())
+        self.paused.clear()
+        for record in paused:
+            adapter = self.adapters.get(record.adapter_id)
+            if adapter is None:
+                record.worker_active = False
+                self._mark_terminal(record, REJECTED, f"未知适配器 {record.adapter_id}")
+                continue
+            if adapter.nbytes > self.memory_limit:
+                record.worker_active = False
+                self._mark_terminal(
+                    record, REJECTED,
+                    f"适配器大小 {self._fmt(adapter.nbytes)} 超过内存上限 "
+                    f"{self._fmt(self.memory_limit)}",
+                )
+                continue
+            record.status = PENDING
+            record.detail = "缩容完成，恢复调度"
+            record.epoch += 1
+            record.add_event("缩容完成，恢复调度")
+            self._pause_wakeups.append(record)
+        self._cond.notify_all()
+
+    def _drain_wakeups_locked(self) -> None:
+        """调用时持锁：把恢复的请求重新交给线程池（新线程会先等锁释放）。"""
+        records, self._pause_wakeups = self._pause_wakeups, []
+        for record in records:
+            if record.status in TERMINAL_STATES or record.id in self.paused:
+                continue
+            record.worker_active = True
+            self._pool.submit(self._process, record, record.epoch)
 
     def snapshot(self) -> dict:
         """供网页轮询的整体状态快照。"""
@@ -206,7 +400,7 @@ class LoRAScheduler:
                 }
                 for r in self._requests
             ]
-            counts = {s: 0 for s in (PENDING, LOADING, RUNNING, SUCCESS, FAILED, REJECTED)}
+            counts = {s: 0 for s in (PENDING, LOADING, RUNNING, PAUSED, SUCCESS, FAILED, REJECTED)}
             for r in self._requests:
                 counts[r.status] += 1
             return {
@@ -216,6 +410,13 @@ class LoRAScheduler:
                     "free": self.memory_limit - self.committed,
                     "base_model_nbytes": self.model.base_nbytes,
                     "evictions": self.evictions,
+                },
+                "shrink": {
+                    "effective_limit": self.memory_limit,
+                    "target": self.shrink_target,
+                    "pinned_adapter": self.pinned_adapter,
+                    "paused": len(self.paused),
+                    "active": self.shrink_target is not None,
                 },
                 "config": {
                     "load_delay": self.load_delay,
@@ -246,9 +447,31 @@ class LoRAScheduler:
     # ------------------------------------------------------------------ #
     # 请求处理主循环（工作线程内运行）
     # ------------------------------------------------------------------ #
-    def _process(self, record: RequestRecord) -> None:
+    def _process(self, record: RequestRecord, epoch: int = 0) -> None:
         while True:
             with self._lock:
+                if epoch != record.epoch:
+                    return  # 旧线程：暂停/恢复后由新线程接手
+                if record.status in TERMINAL_STATES:
+                    record.worker_active = False
+                    return
+
+                # 缩容等待期间：已暂停的请求让出工作线程，等恢复时重新调度
+                if record.status == PAUSED or record.id in self.paused:
+                    return
+
+                # 缩容等待期间：尚未认领、也未加入加载批次的请求先暂停；
+                # 所选适配器本身继续接单。
+                if (
+                    self.shrink_target is not None
+                    and record.status == PENDING
+                    and not record.claimed
+                    and record.gen is None
+                    and record.adapter_id != self.pinned_adapter
+                ):
+                    self._pause_record_locked(record)
+                    return
+
                 adapter = self.adapters[record.adapter_id]
 
                 # 唤醒后复查：本请求等待的那一批加载已经失败
@@ -258,6 +481,7 @@ class LoRAScheduler:
                         record, FAILED,
                         f"适配器 {adapter.id} 加载失败（第 {record.gen} 批）",
                     )
+                    self._after_quota_change_locked()
                     return
 
                 if adapter.state == A_RESIDENT:
@@ -332,13 +556,15 @@ class LoRAScheduler:
                 record.finished_at = time.time()
                 record.wait_ms = round((record.started_at - record.created_at) * 1000, 1)
                 record.add_event(f"推理完成，用时 {infer_ms} ms；权重保留在内存")
-                # 释放认领后适配器可能变闲置，唤醒排队者以触发 LRU 腾挪
+                # 释放认领后适配器可能变闲置：推进缩容 / 唤醒排队者
+                self._after_quota_change_locked()
                 self._cond.notify_all()
         except Exception as exc:  # pragma: no cover - 防御性分支
             with self._lock:
                 self._release_claim(adapter, record)
                 adapter.last_used_at = time.time()
                 self._mark_terminal(record, FAILED, f"推理异常: {exc!r}")
+                self._after_quota_change_locked()
                 self._cond.notify_all()
 
     def _claim(self, adapter: Adapter, record: RequestRecord) -> None:
@@ -353,6 +579,15 @@ class LoRAScheduler:
             adapter.in_use -= 1
             record.claimed = False
 
+    def _pause_record_locked(self, record: RequestRecord) -> None:
+        """调用时持锁：把尚未认领的请求移出工作线程并登记为暂停。"""
+        record.epoch += 1          # 旧工作线程（若有）据此退出
+        record.status = PAUSED
+        record.detail = self.pause_reason or "缩容等待中，暂停调度"
+        record.worker_active = False
+        self.paused[record.id] = record
+        record.add_event(f"暂停调度：{record.detail}")
+
     # ------------------------------------------------------------------ #
     # 加载 / 卸载
     # ------------------------------------------------------------------ #
@@ -365,6 +600,7 @@ class LoRAScheduler:
             idle = [
                 a for a in self.adapters.values()
                 if a.state == A_RESIDENT and a.in_use == 0
+                and a.id != self.pinned_adapter
             ]
             idle.sort(key=lambda a: a.last_used_at)
             for victim in idle:
@@ -430,6 +666,8 @@ class LoRAScheduler:
                     adapter.failed_gens.add(gen)
                     # 只保留最近若干批次记录，避免无界增长
                     adapter.failed_gens = set(sorted(adapter.failed_gens)[-16:])
+                    # 加载失败也会腾出空间：可能直接满足缩容目标
+                    self._after_quota_change_locked()
                     self._cond.notify_all()  # 唤醒本次加载的全部等待者
             return
 
@@ -440,6 +678,8 @@ class LoRAScheduler:
                 adapter.load_successes += 1
                 adapter.last_used_at = time.time()
                 self.current_loading.discard(adapter_id)
+                # 加载完成后占用不变，但等待批次可能已满足缩容目标
+                self._after_quota_change_locked()
                 self._cond.notify_all()  # 唤醒等待同一批加载的请求
 
     # ------------------------------------------------------------------ #

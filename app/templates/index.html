@@ -68,6 +68,13 @@
                  padding:4px 10px; font-size:12px; }
   .inline { display:flex; gap:10px; align-items:end; flex-wrap:wrap; }
   .inline > div { flex:1; min-width:140px; }
+  .pill.paused { background:#332b45; color:var(--purple); }
+  .badge.pinned { color:var(--purple); border-color:var(--purple); }
+  .shrinkbar { margin-top:12px; padding:10px 12px; border-radius:8px;
+               background:var(--panel2); border:1px solid var(--line); font-size:12.5px; }
+  .shrinkbar.active { border-color:var(--purple); }
+  .shrinkbar .line { display:flex; justify-content:space-between; gap:10px; }
+  .shrinkbar .line + .line { margin-top:4px; }
 </style>
 </head>
 <body>
@@ -92,6 +99,11 @@
         <b>模型维度</b><span id="dimtext">—</span>
         <b>工作线程</b><span id="workertext">—</span>
       </div>
+      <div class="shrinkbar" id="shrinkbar">
+        <div class="line"><span>生效上限</span><b id="effectiveLimit">—</b></div>
+        <div class="line"><span>缩容目标</span><b id="shrinkTarget">无</b></div>
+        <div class="line"><span>保留适配器 / 暂停请求</span><b id="pinnedText">—</b></div>
+      </div>
     </div>
     <div class="panel">
       <h2>慢加载 / 慢推理模拟</h2>
@@ -107,6 +119,21 @@
         <button class="btn" id="applyDelay">应用</button>
       </div>
       <p class="hint">设为 0 可关闭模拟延迟；加载失败由下方适配器卡片上的开关控制，仅作用于下一次加载。</p>
+
+      <h2 style="margin-top:18px">为同机服务腾内存（缩容）</h2>
+      <div class="inline">
+        <div>
+          <label>新上限（如 2MiB / 1024）</label>
+          <input id="shrinkLimit" placeholder="例如：2MiB">
+        </div>
+        <div style="flex:1.4">
+          <label>缩容期间继续接单的已驻留适配器</label>
+          <select id="shrinkAdapter"></select>
+        </div>
+        <button class="btn" id="shrinkBtn">应用缩容</button>
+        <button class="btn ghost" id="cancelShrinkBtn">取消待生效缩容</button>
+      </div>
+      <p class="hint" id="shrinkHint">仅在所选适配器已驻留、目标装得下它、且无待生效缩容时接受设置；生效上限降到目标后自动切换。</p>
     </div>
   </section>
 
@@ -157,7 +184,7 @@
 
 <script>
 const STATUS_CN = {
-  pending:"排队中", loading:"加载等待中", running:"推理中",
+  pending:"排队中", loading:"加载等待中", running:"推理中", paused:"已暂停",
   success:"成功", failed:"失败", rejected:"已拒绝",
 };
 const STATE_CN = {unloaded:"未加载", loading:"加载中", resident:"已驻留", failed:"加载失败"};
@@ -192,19 +219,37 @@ async function render() {
   document.getElementById("loadDelay").placeholder = s.config.load_delay + " 秒";
   document.getElementById("inferDelay").placeholder = s.config.infer_delay + " 秒";
 
-  // 适配器卡片 + 下拉框
+  // 缩容状态：生效上限与缩容目标同时显示
+  const shrink = s.shrink || {};
+  document.getElementById("effectiveLimit").textContent = fmtBytes(s.memory.limit);
+  document.getElementById("shrinkTarget").textContent =
+    shrink.target === null || shrink.target === undefined ? "无（已稳定）" : fmtBytes(shrink.target);
+  document.getElementById("pinnedText").textContent = shrink.active
+    ? `${shrink.pinned_adapter} · 暂停 ${shrink.paused} 笔`
+    : `无 · 暂停 ${shrink.paused || 0} 笔`;
+  const shrinkBar = document.getElementById("shrinkbar");
+  shrinkBar.className = "shrinkbar" + (shrink.active ? " active" : "");
+  document.getElementById("cancelShrinkBtn").disabled = !shrink.active;
+
+  // 适配器卡片 + 提交下拉框 + 缩容保留适配器下拉框
   const wrap = document.getElementById("adapters");
   const sel = document.getElementById("selAdapter");
+  const shrinkSel = document.getElementById("shrinkAdapter");
   const currentSel = sel.value;
+  const currentShrinkSel = shrinkSel.value || shrink.pinned_adapter || "";
   wrap.innerHTML = "";
   sel.innerHTML = "";
+  shrinkSel.innerHTML = "";
   for (const a of s.adapters) {
     sel.insertAdjacentHTML("beforeend", `<option value="${a.id}">${a.id}（rank=${a.rank}，${fmtBytes(a.nbytes)}）</option>`);
+    shrinkSel.insertAdjacentHTML("beforeend",
+      `<option value="${a.id}"${a.state !== "resident" ? " disabled" : ""}>${a.id}（${STATE_CN[a.state] || a.state}，${fmtBytes(a.nbytes)}）</option>`);
+    const pinned = shrink.pinned_adapter === a.id;
     const card = document.createElement("div");
     card.className = "adapter";
     card.innerHTML = `
       <div class="top">
-        <span class="name">${a.id}</span>
+        <span class="name">${a.id}${pinned ? ' <span class="badge pinned">缩容保留</span>' : ""}</span>
         <span class="badge ${a.state}">${STATE_CN[a.state] || a.state}</span>
       </div>
       <div class="row"><span>rank / 大小</span><b>${a.rank} · ${fmtBytes(a.nbytes)}</b></div>
@@ -218,6 +263,7 @@ async function render() {
     wrap.appendChild(card);
   }
   if (currentSel) sel.value = currentSel;
+  if (currentShrinkSel) shrinkSel.value = currentShrinkSel;
   wrap.querySelectorAll("button[data-adapter]").forEach(btn => {
     btn.onclick = async () => {
       await post("/api/simulate/fail-next", {adapter_id: btn.dataset.adapter, value: btn.dataset.fail === "1"});
@@ -244,7 +290,7 @@ async function render() {
         `<li>${new Date(e.at*1000).toLocaleTimeString()} · ${e.message}</li>`).join("")}</ul>`;
       return `<tr>
         <td>${r.id}${r.loaded_for ? ' <span class="pill loading">触发加载</span>' : ""}</td>
-        <td>${r.adapter_id}</td>
+        <td>${r.adapter_id}${shrink.pinned_adapter === r.adapter_id ? ' <span class="pill paused">保留</span>' : ""}</td>
         <td><span class="pill ${r.status}">${STATUS_CN[r.status] || r.status}</span></td>
         <td>${r.detail}</td>
         <td>${result}</td>
@@ -283,6 +329,38 @@ document.getElementById("applyDelay").onclick = async () => {
   if (ld !== "") body.load_delay = Number(ld);
   if (idv !== "") body.infer_delay = Number(idv);
   await post("/api/config", body);
+  render();
+};
+document.getElementById("shrinkBtn").onclick = async () => {
+  const hint = document.getElementById("shrinkHint");
+  const limit = document.getElementById("shrinkLimit").value.trim();
+  const adapter_id = document.getElementById("shrinkAdapter").value;
+  if (!limit) {
+    hint.innerHTML = `<span class="err">请填写新的内存上限（例如 2MiB）</span>`;
+    return;
+  }
+  if (!adapter_id) {
+    hint.innerHTML = `<span class="err">请选择一款已驻留的适配器</span>`;
+    return;
+  }
+  try {
+    const r = await post("/api/shrink", {limit, adapter_id});
+    hint.textContent = r.active
+      ? `缩容待生效：目标 ${fmtBytes(r.target)}，当前生效上限仍为 ${fmtBytes(r.effective_limit)}；已暂停 ${r.paused} 笔请求`
+      : `上限已生效：${fmtBytes(r.effective_limit)}`;
+  } catch (e) {
+    hint.innerHTML = `<span class="err">${e.message}</span>`;
+  }
+  render();
+};
+document.getElementById("cancelShrinkBtn").onclick = async () => {
+  const hint = document.getElementById("shrinkHint");
+  try {
+    const r = await api("/api/shrink", {method: "DELETE"});
+    hint.textContent = r.active ? "缩容仍在进行" : `已取消缩容，生效上限 ${fmtBytes(r.effective_limit)}`;
+  } catch (e) {
+    hint.innerHTML = `<span class="err">${e.message}</span>`;
+  }
   render();
 };
 document.getElementById("clearBtn").onclick = async () => {

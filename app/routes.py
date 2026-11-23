@@ -4,6 +4,8 @@ from __future__ import annotations
 import numpy as np
 from flask import Blueprint, current_app, jsonify, render_template, request
 
+from .config import parse_size
+
 bp = Blueprint("main", __name__)
 
 
@@ -52,6 +54,36 @@ def submit_request():
 
     record = scheduler.submit(adapter_id, x)
     return jsonify({"id": record.id, "status": record.status, "detail": record.detail}), 202
+
+
+@bp.post("/api/shrink")
+def set_shrink():
+    """调低内存上限并指定缩容期间继续接单的已驻留适配器。"""
+    payload = request.get_json(silent=True) or {}
+    raw_limit = payload.get("limit")
+    adapter_id = payload.get("adapter_id")
+    scheduler = _scheduler()
+    if raw_limit is None:
+        return jsonify({"error": "缺少 limit（新的内存上限，支持 4.5MiB / 1024 等写法）"}), 400
+    try:
+        target = parse_size(raw_limit)
+    except (TypeError, ValueError):
+        return jsonify({"error": f"无法解析内存上限: {raw_limit!r}"}), 400
+    if target <= 0:
+        return jsonify({"error": "内存上限必须大于 0"}), 400
+    if not adapter_id:
+        return jsonify({"error": "缺少 adapter_id（缩容期间继续接单的已驻留适配器）"}), 400
+    try:
+        state = scheduler.shrink(target, str(adapter_id))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify(state)
+
+
+@bp.delete("/api/shrink")
+def cancel_shrink():
+    """取消尚未生效的缩容，恢复原上限并重新调度暂停请求。"""
+    return jsonify(_scheduler().cancel_shrink())
 
 
 @bp.post("/api/simulate/fail-next")

@@ -1,7 +1,9 @@
 """调度器核心规则测试。"""
 import threading
 
-from conftest import make_scheduler, x_vec, wait_done, wait_state
+from conftest import (
+    make_scheduler, x_vec, wait_done, wait_state, wait_until, get_record,
+)
 from app.scheduler import (
     SUCCESS, FAILED, REJECTED, LOADING, PENDING, A_RESIDENT,
 )
@@ -29,16 +31,6 @@ def install_gates(sched, load_blocked=(), infer_blocked=()):
     sched.test_gates.extend(infer_gates.values())
     return load_gates, infer_gates
 
-
-def wait_until(predicate, timeout=10.0, interval=0.01):
-    """轮询直到谓词成立。"""
-    import time
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate():
-            return
-        time.sleep(interval)
-    raise AssertionError("谓词在超时前未成立")
 
 
 def test_basic_inference_and_determinism(sizes):
@@ -116,6 +108,9 @@ def test_request_waits_until_space_freed(sizes):
 
     r2_id = sched.submit("lora-small", x_vec()).id
     pending = wait_state(sched, r2_id, {PENDING})
+    # 刚提交的记录默认也是 pending，需等工作线程真正尝试加载后才更新说明
+    wait_until(lambda: "等待内存腾出" in get_record(sched, r2_id).detail)
+    pending = get_record(sched, r2_id)
     assert "等待内存腾出" in pending.detail
     # 推理中的适配器不能被卸载，额度仍被 medium 全额占用
     assert sched.committed == sizes["lora-medium"]
